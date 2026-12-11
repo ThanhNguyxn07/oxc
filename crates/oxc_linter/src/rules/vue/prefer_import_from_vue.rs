@@ -2,7 +2,11 @@ use oxc_diagnostics::OxcDiagnostic;
 use oxc_macros::declare_oxc_lint;
 use oxc_span::Span;
 
-use crate::{context::LintContext, rule::Rule};
+use crate::{
+    context::LintContext,
+    module_record::{ExportEntry, ExportImportName, ImportEntry, ImportImportName},
+    rule::Rule,
+};
 
 fn prefer_import_from_vue_diagnostic(span: Span) -> OxcDiagnostic {
     OxcDiagnostic::warn("Use imports from `vue` instead of `@vue/*`.").with_label(span)
@@ -48,16 +52,56 @@ declare_oxc_lint!(
 
 const VUE_MODULES: &[&str; 4] =
     &["@vue/reactivity", "@vue/runtime-core", "@vue/runtime-dom", "@vue/shared"];
+
+// `vue` re-exports only these names from `@vue/shared`.
+const VUE_SHARED_EXPORTS: &[&str; 7] = &[
+    "camelize",
+    "capitalize",
+    "normalizeClass",
+    "normalizeProps",
+    "normalizeStyle",
+    "toDisplayString",
+    "toHandlerKey",
+];
+
+fn is_vue_export(module: &str, name: Option<&str>) -> bool {
+    module != "@vue/shared" || name.is_some_and(|name| VUE_SHARED_EXPORTS.contains(&name))
+}
+
+fn import_name(entry: &ImportEntry) -> Option<&str> {
+    match &entry.import_name {
+        ImportImportName::Name(name) => Some(name.name()),
+        _ => None,
+    }
+}
+
+fn export_name(entry: &ExportEntry) -> Option<&str> {
+    match &entry.import_name {
+        ExportImportName::Name(name) => Some(name.name()),
+        _ => None,
+    }
+}
 impl Rule for PreferImportFromVue {
     fn run_once(&self, ctx: &LintContext) {
         let records = ctx.module_record();
 
         for entry in &records.import_entries {
-            if VUE_MODULES.contains(&entry.module_request.name.as_str()) {
-                ctx.diagnostic_with_fix(
-                    prefer_import_from_vue_diagnostic(entry.module_request.span),
-                    |fixer| fixer.replace(entry.module_request.span, "'vue'".to_string()),
-                );
+            let module = entry.module_request.name();
+            if !VUE_MODULES.contains(&module) || !is_vue_export(module, import_name(entry)) {
+                continue;
+            }
+            let diagnostic = prefer_import_from_vue_diagnostic(entry.module_request.span);
+            if records
+                .import_entries
+                .iter()
+                .filter(|other| other.module_request.span == entry.module_request.span)
+                .all(|other| is_vue_export(module, import_name(other)))
+            {
+                ctx.diagnostic_with_fix(diagnostic, |fixer| {
+                    fixer.replace(entry.module_request.span, "'vue'".to_string())
+                });
+            } else {
+                ctx.diagnostic(diagnostic);
             }
         }
 
@@ -65,10 +109,23 @@ impl Rule for PreferImportFromVue {
             let Some(name) = &entry.module_request else {
                 continue;
             };
-            if VUE_MODULES.contains(&name.name.as_str()) {
-                ctx.diagnostic_with_fix(prefer_import_from_vue_diagnostic(name.span), |fixer| {
+            if !VUE_MODULES.contains(&name.name())
+                || !is_vue_export(name.name(), export_name(entry))
+            {
+                continue;
+            }
+            let diagnostic = prefer_import_from_vue_diagnostic(name.span);
+            if records
+                .indirect_export_entries
+                .iter()
+                .filter(|other| other.module_request.as_ref().is_some_and(|o| o.span == name.span))
+                .all(|other| is_vue_export(name.name(), export_name(other)))
+            {
+                ctx.diagnostic_with_fix(diagnostic, |fixer| {
                     fixer.replace(name.span, "'vue'".to_string())
                 });
+            } else {
+                ctx.diagnostic(diagnostic);
             }
         }
 
@@ -101,6 +158,8 @@ fn test() {
         ("export { createApp } from 'vue'", None, None, None),
         ("export * from 'vue'", None, None, None),
         ("import Foo from 'foo'", None, None, None),
+        ("import { escapeHtml, isArray } from '@vue/shared'", None, None, None),
+        ("export { isArray } from '@vue/shared'", None, None, None),
         (
             "import { createApp } from 'vue'
 			    export { createApp }",
@@ -121,6 +180,7 @@ fn test() {
         ("import { computed } from '@vue/runtime-core'", None, None, None),
         ("import { computed } from '@vue/reactivity'", None, None, None),
         ("import { normalizeClass } from '@vue/shared'", None, None, None),
+        ("import { normalizeClass, isArray } from '@vue/shared'", None, None, None),
         ("import { unknown } from '@vue/reactivity'", None, None, None),
         ("import { unknown } from '@vue/runtime-dom'", None, None, None),
         ("import * as Foo from '@vue/reactivity'", None, None, None),
@@ -149,6 +209,11 @@ fn test() {
         ("export { computed } from '@vue/reactivity'", "export { computed } from 'vue'", None),
         ("export { computed } from '@vue/runtime-dom'", "export { computed } from 'vue'", None),
         ("import unknown from '@vue/runtime-dom'", "import unknown from 'vue'", None),
+        (
+            "import { normalizeClass, isArray } from '@vue/shared'",
+            "import { normalizeClass, isArray } from '@vue/shared'",
+            None,
+        ),
     ];
     Tester::new(PreferImportFromVue::NAME, PreferImportFromVue::PLUGIN, pass, fail)
         .expect_fix(fix)
